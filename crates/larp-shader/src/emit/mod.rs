@@ -829,11 +829,9 @@ fn emit_forms(
     }
     // A wave-local loop trip count cannot be used to rendezvous the whole group.
     // Keep each guest wave on one host wave when the pair rewriter accepts it.
-    if native.wave64 && host_uses_wave32() && by_hash::rule(c).is_none()
-        && matches!(native.io, crate::native::StageIo::Cs(cs) if {
-            let threads = cs.threads.iter().product::<u32>();
-            threads > 64 && threads.is_multiple_of(64) && cs.lds_bytes() == 0
-        }) && independently_counted_loop(p)
+    if by_hash::loop_pairs_gate(native, host_uses_wave32())
+        && by_hash::rule(c).is_none()
+        && independently_counted_loop(p)
         && let Ok((paired, Some(32))) = lane_pairs(c, native, p)
     {
         return Ok(paired);

@@ -545,12 +545,25 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
         )
 }
 
+/// Whether the translator may take `program` as lane pairs for a loop each
+/// console wave counts on its own (`independently_counted_loop`), by what is
+/// known without its code read: [`rules_digest`] keys `bitcode/pairs.rs` for
+/// these programs that have a backward branch.
+pub(super) fn loop_pairs_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
+    host_wave32
+        && program.wave64
+        && matches!(program.io, crate::native::StageIo::Cs(cs) if {
+            let threads = cs.threads.iter().product::<u32>();
+            threads > 64 && threads.is_multiple_of(64) && cs.lds_bytes() == 0
+        })
+}
+
 /// The rules by hash and optional subsystem sources that apply to `container`,
 /// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
-/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
-/// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
+/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
+/// for the loops of [`loop_pairs_gate`], `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
@@ -756,17 +769,18 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
-    if host_wave32
+    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
+        crate::gfx10::scan_features(&p.patched_code())
+    });
+    let pairs_by_rule = host_wave32
         && rule_of(h) == Some(Rule::LanePairs)
-        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
-    {
+        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64);
+    let pairs_by_loop = features.backward_branch && program.is_some_and(|p| loop_pairs_gate(p, host_wave32));
+    if pairs_by_rule || pairs_by_loop {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
     }
-    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
-    });
     if features.bvh {
         push_tag!(15);
         f.bytes(scoped_intersect);
@@ -894,7 +908,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 5);
+        assert_eq!(aux.len(), 6);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1035,6 +1049,22 @@ mod tests {
         tags.clear();
         let _ = rules_digest(h_pairs, Some(&cs64), Rules::default(), false, Some(&mut tags));
         assert!(!tags.contains(&14), "wave64 host must not emit tag 14: {tags:?}");
+
+        // Tag 14 too for a program the translator may take as lane pairs for its own loop
+        // (`independently_counted_loop`), and for none without a loop, of one console wave,
+        // or on a wave64 host.
+        for (threads, code, host_wave32, want) in [
+            ([128, 1, 1], [0x0600_0200, 0xBF82_FFFE, 0xBF81_0000], true, true),
+            ([128, 1, 1], [0x0600_0200, 0x0600_0200, 0xBF81_0000], true, false),
+            ([64, 1, 1], [0x0600_0200, 0xBF82_FFFE, 0xBF81_0000], true, false),
+            ([128, 1, 1], [0x0600_0200, 0xBF82_FFFE, 0xBF81_0000], false, false),
+        ] {
+            let mut p = cs_program(true, threads);
+            p.code = to_bytes(&code);
+            tags.clear();
+            let _ = rules_digest(UNLISTED, Some(&p), Rules::default(), host_wave32, Some(&mut tags));
+            assert_eq!(tags.contains(&14), want, "{threads:?}, wave32 host {host_wave32}: {tags:?}");
+        }
 
         // Tag 15: BVH opcode (`image_bvh64_intersect_ray`: MIMG op 0xE7 => bit 7 in bit 0).
         let mut p_bvh = cs_program(false, [64, 1, 1]);
