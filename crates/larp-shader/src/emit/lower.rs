@@ -8159,6 +8159,44 @@ impl<'a> Lower<'a> {
             .op(self.cur, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[width, off, a])
     }
 
+    /// `s_bfe_u32`/`s_bfe_i32`: `b` holds the offset in bits 0-4 and the width in bits
+    /// 16-22 (0..127). Widths from 32 on take all remaining bits, which
+    /// [`Self::bfe_op`] alone does not (it reads `width[4:0]`).
+    fn s_bfe(&mut self, a: V, b: V, signed: bool) -> V {
+        let c = self.cur;
+        if let Some(bk) = self.s.m.int_value(b) {
+            let bk = bk as u32;
+            let off_k = bk & 31;
+            let w_k = (bk >> 16) & 0x7F;
+            if w_k >= 32 {
+                let sh = self.s.m.i32(off_k);
+                self.s
+                    .m
+                    .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, sh)
+            } else {
+                let (wk, ok) = (self.s.m.i32(w_k), self.s.m.i32(off_k));
+                self.bfe_op(a, ok, wk, signed)
+            }
+        } else {
+            let (k16, k127, k31, k32) = (
+                self.s.m.i32(16),
+                self.s.m.i32(0x7F),
+                self.s.m.i32(31),
+                self.s.m.i32(32),
+            );
+            let w = self.s.m.bin(c, Bin::LShr, b, k16);
+            let w = self.s.m.bin(c, Bin::And, w, k127);
+            let full = self.s.m.cmp(c, pred::IUGE, w, k32);
+            let off = self.s.m.bin(c, Bin::And, b, k31);
+            let all = self
+                .s
+                .m
+                .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
+            let part = self.bfe_op(a, b, w, signed);
+            self.s.m.select(c, full, all, part)
+        }
+    }
+
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
     /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
     fn is_nan_f32(&mut self, f: V) -> V {
@@ -9758,10 +9796,7 @@ impl<'a> Lower<'a> {
             MeshExprNode::SBfeU32(a, b) => {
                 let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
                 let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
-                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                let w = self.s.m.bin(c, Bin::LShr, vb, k16);
-                let w = self.s.m.bin(c, Bin::And, w, k127);
-                self.bfe(va, vb, w, false)
+                self.s_bfe(va, vb, false)
             }
             MeshExprNode::Select(cond, a, b) => {
                 let vc = self.eval_mesh_bool(cone, cond, e_vals, b_vals)?;
@@ -11683,37 +11718,7 @@ impl<'a> Lower<'a> {
                 // take all remaining bits, so keep the `w >= 32` guard for `s_bfe`).
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let signed = name == "s_bfe_i32";
-                let r = if let Some(bk) = self.s.m.int_value(b) {
-                    let bk = bk as u32;
-                    let off_k = bk & 31;
-                    let w_k = (bk >> 16) & 0x7F;
-                    if w_k >= 32 {
-                        let sh = self.s.m.i32(off_k);
-                        self.s
-                            .m
-                            .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, sh)
-                    } else {
-                        let (wk, ok) = (self.s.m.i32(w_k), self.s.m.i32(off_k));
-                        self.bfe_op(a, ok, wk, signed)
-                    }
-                } else {
-                    let (k16, k127, k31, k32) = (
-                        self.s.m.i32(16),
-                        self.s.m.i32(0x7F),
-                        self.s.m.i32(31),
-                        self.s.m.i32(32),
-                    );
-                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                    let w = self.s.m.bin(c, Bin::And, w, k127);
-                    let full = self.s.m.cmp(c, pred::IUGE, w, k32);
-                    let off = self.s.m.bin(c, Bin::And, b, k31);
-                    let all = self
-                        .s
-                        .m
-                        .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
-                    let part = self.bfe_op(a, b, w, signed);
-                    self.s.m.select(c, full, all, part)
-                };
+                let r = self.s_bfe(a, b, signed);
                 (r, None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
